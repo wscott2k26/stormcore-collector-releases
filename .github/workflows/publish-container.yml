@@ -1,0 +1,63 @@
+name: Publish verified StormCore collector to GHCR
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+permissions:
+  contents: read
+  packages: write
+jobs:
+  registry:
+    if: github.event_name == 'workflow_dispatch' || github.event.release.tag_name == 'v0.2.0-rc.1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Verify published distribution and promote unchanged signed image
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REGISTRY_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          trap 'docker logout ghcr.io >/dev/null 2>&1 || true; rm -rf "$work"' EXIT
+          cd "$work"
+          gh release view v0.2.0-rc.1 --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease,assets > metadata.json
+          python3 - <<'PY'
+          import json
+          r=json.load(open('metadata.json')); assert not r['isDraft'] and r['isPrerelease']
+          names={a['name'] for a in r['assets']}
+          assert {'collector-image.tar.gz','stormandme-linux-signing.asc','stormcore-collector-0.2.0-rc.1.SHA256SUMS','stormcore-collector-0.2.0-rc.1.SHA256SUMS.asc','stormcore-third-party-source-0.2.0-rc.1.zip','PUBLIC-ASSET-SHA256SUMS','README.txt'} <= names
+          PY
+          gh release download v0.2.0-rc.1 --repo "$GITHUB_REPOSITORY"
+          test "$(sha256sum collector-image.tar.gz | cut -d' ' -f1)" = 9be245b7b96699de18d6272cdc375d89ebbcd5e2a1bc0f89827fc65037ca0e7e
+          sha256sum --strict -c PUBLIC-ASSET-SHA256SUMS
+          mkdir -m 700 "$work/gpg"
+          export GNUPGHOME="$work/gpg"
+          gpg --batch --import stormandme-linux-signing.asc
+          test "$(gpg --batch --with-colons --fingerprint --list-keys | awk -F: '$1=="fpr"{print $10}' | head -1)" = 3F884AF5ED7C2CDF3648C96C8ECD414CBF31B14A
+          gpg --batch --status-fd 1 --verify stormcore-collector-0.2.0-rc.1.SHA256SUMS.asc stormcore-collector-0.2.0-rc.1.SHA256SUMS > gpg-status.txt
+          grep -E '^\[GNUPG:\] VALIDSIG .*3F884AF5ED7C2CDF3648C96C8ECD414CBF31B14A' gpg-status.txt
+          sha256sum --strict -c stormcore-collector-0.2.0-rc.1.SHA256SUMS
+          docker load -i collector-image.tar.gz
+          local=stormcore-collector:0.2.0-rc.1
+          remote=ghcr.io/wscott2k26/stormcore-collector:0.2.0-rc.1
+          test "$(docker image inspect --format '{{.Config.User}}' "$local")" = node
+          id="$(docker image inspect --format '{{.Id}}' "$local")"
+          docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges "$local" --help
+          printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          if docker manifest inspect "$remote" > remote-existing.json 2> registry-error.txt; then
+            docker pull "$remote"
+            test "$(docker image inspect --format '{{.Id}}' "$remote")" = "$id" || { echo 'Existing tag differs; refusing overwrite'; exit 2; }
+            echo 'Existing tag matches the reviewed image; no overwrite'
+          else
+            grep -Eiq 'manifest unknown|no such manifest|manifest .* not found|name unknown' registry-error.txt || { echo 'Registry existence could not be verified; refusing overwrite'; exit 2; }
+            docker tag "$local" "$remote"
+            docker push "$remote"
+            docker image rm "$remote"
+            docker pull "$remote"
+            test "$(docker image inspect --format '{{.Id}}' "$remote")" = "$id"
+          fi
+          echo 'PASS exact signed image content readback from GHCR'
+          docker image inspect --format '{{json .RepoDigests}}' "$remote"
+          echo 'Registry push does not establish public visibility. Verify anonymous pull separately.'
