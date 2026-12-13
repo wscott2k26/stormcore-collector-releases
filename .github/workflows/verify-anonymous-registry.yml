@@ -1,0 +1,23 @@
+name: Verify anonymous StormCore registry pull
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/verify-anonymous-registry.yml']
+  workflow_dispatch:
+permissions: {}
+jobs:
+  public-pull:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Anonymous immutable image pull and offline smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
+          export DOCKER_CONFIG="$(mktemp -d)"
+          trap 'rm -rf "$DOCKER_CONFIG"' EXIT
+          image=ghcr.io/wscott2k26/stormcore-collector@sha256:c61d53dad0bca32e6533b0682c9d5a849eee247f499fb2da7ed5994bd4bc818c
+          docker pull "$image"
+          test "$(docker image inspect --format '{{.Config.User}}' "$image")" = node
+          docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges "$image" --help
+          echo 'PASS anonymous pinned registry pull and offline nonroot startup'
